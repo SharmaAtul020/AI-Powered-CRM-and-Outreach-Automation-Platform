@@ -32,9 +32,18 @@ import threading
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, asdict
+from datetime import datetime, timezone
+import re
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
+import psycopg
+from fastapi import APIRouter, Depends, FastAPI, HTTPException
+from pydantic import BaseModel, ConfigDict
+
 from ai.gemini_client import GeminiClient
+from backend.app.core.db import transaction
+from backend.app.core.security import require_roles
+from backend.app.services.audit_service import log_action
 
 logger = logging.getLogger(__name__)
 
@@ -406,3 +415,276 @@ class CachedGeminiClient:
         summary = self.tracker.summary()
         summary["cache"] = self.cache.stats()
         return summary
+
+
+# ---------------------------------------------------------------------------
+# Admin API Key Management & RBAC-Protected Settings Endpoints (BE-66)
+# ---------------------------------------------------------------------------
+
+MANAGED_API_KEY_ENV_MAP: Dict[str, str] = {
+    "gemini_api_key": "GEMINI_API_KEY",
+    "contactout_api_key": "CONTACTOUT_API_KEY",
+    "snov_api_key": "SNOV_API_KEY",
+    "email_verifier_api_key": "EMAIL_VERIFIER_API_KEY",
+    "email_provider_api_key": "EMAIL_PROVIDER_API_KEY",
+    "scraper_ingest_secret": "SCRAPER_INGEST_SECRET",
+    "provider_webhook_secret": "PROVIDER_WEBHOOK_SECRET",
+}
+
+_KEY_NAME_PATTERN = re.compile(r"^[a-z0-9_]+$")
+
+
+def mask_api_key(value: Optional[str]) -> Optional[str]:
+    """Return a masked key showing at most the last 4 characters.
+
+    Values with length <= 4 are fully masked as ``****`` so raw secrets are
+    never exposed in API responses or audit details.
+    """
+    if not value:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) <= 4:
+        return "****"
+    return f"****{cleaned[-4:]}"
+
+
+def normalize_key_name(key_name: str) -> str:
+    """Validate and normalize an API key identifier."""
+    normalized = key_name.strip().lower()
+    if not normalized or not _KEY_NAME_PATTERN.fullmatch(normalized):
+        raise HTTPException(
+            status_code=422,
+            detail="API key name must be non-empty alphanumeric/underscore characters.",
+        )
+    return normalized
+
+
+class MaskedApiKeyInfo(BaseModel):
+    """Public representation of a configured API key (never includes raw secrets)."""
+
+    name: str
+    masked_value: Optional[str] = None
+    configured: bool
+    updated_at: Optional[str] = None
+    updated_by: Optional[str] = None
+
+
+class AdminApiKeysResponse(BaseModel):
+    """Response payload for GET /api/v1/admin/settings/keys."""
+
+    keys: Dict[str, MaskedApiKeyInfo]
+
+
+class AdminApiKeysUpdateResponse(BaseModel):
+    """Response payload for PUT /api/v1/admin/settings/keys."""
+
+    status: str = "updated"
+    rotated_keys: List[str]
+    keys: Dict[str, MaskedApiKeyInfo]
+
+
+class UpdateApiKeysRequest(BaseModel):
+    """Request payload for rotating one or more admin API keys.
+
+    Supports ``{"keys": {"gemini_api_key": "..."}}``,
+    ``{"key_name": "gemini_api_key", "api_key": "..."}``, or top-level
+    key-value pairs such as ``{"gemini_api_key": "..."}``.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    keys: Optional[Dict[str, Any]] = None
+    key_name: Optional[str] = None
+    api_key: Optional[str] = None
+    value: Optional[str] = None
+
+
+class AdminApiKeyStore:
+    """Thread-safe store for admin-managed API keys with masked views."""
+
+    def __init__(self, env_map: Optional[Dict[str, str]] = None):
+        self._env_map = dict(env_map or MANAGED_API_KEY_ENV_MAP)
+        self._lock = threading.Lock()
+        self._overrides: Dict[str, str] = {}
+        self._metadata: Dict[str, Dict[str, Optional[str]]] = {}
+        self._audit_history: List[Dict[str, Any]] = []
+
+    def _raw_value_unlocked(self, key_name: str) -> Optional[str]:
+        if key_name in self._overrides:
+            return self._overrides[key_name]
+        env_var = self._env_map.get(key_name)
+        if not env_var:
+            return None
+        env_val = os.getenv(env_var)
+        return env_val.strip() if env_val and env_val.strip() else None
+
+    def _all_key_names_unlocked(self) -> List[str]:
+        names = list(self._env_map.keys())
+        for extra_name in self._overrides:
+            if extra_name not in self._env_map:
+                names.append(extra_name)
+        return names
+
+    def _snapshot_unlocked(self) -> Dict[str, MaskedApiKeyInfo]:
+        snapshot: Dict[str, MaskedApiKeyInfo] = {}
+        for name in self._all_key_names_unlocked():
+            masked = mask_api_key(self._raw_value_unlocked(name))
+            meta = self._metadata.get(name, {})
+            snapshot[name] = MaskedApiKeyInfo(
+                name=name,
+                masked_value=masked,
+                configured=masked is not None,
+                updated_at=meta.get("updated_at"),
+                updated_by=meta.get("updated_by"),
+            )
+        return snapshot
+
+    def get_masked_keys(self) -> Dict[str, MaskedApiKeyInfo]:
+        with self._lock:
+            return self._snapshot_unlocked()
+
+    def rotate_keys(
+        self,
+        updates: Dict[str, str],
+        actor: str,
+        actor_role: Optional[str] = None,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, MaskedApiKeyInfo]]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        events: List[Dict[str, Any]] = []
+        with self._lock:
+            for key_name, raw_secret in updates.items():
+                prev_masked = mask_api_key(self._raw_value_unlocked(key_name))
+                new_masked = mask_api_key(raw_secret)
+                self._overrides[key_name] = raw_secret
+                self._metadata[key_name] = {
+                    "updated_at": now_iso,
+                    "updated_by": actor,
+                }
+                event = {
+                    "actor": actor,
+                    "action": "api_key_rotated",
+                    "entity_type": "admin_settings",
+                    "entity_id": key_name,
+                    "details": {
+                        "key_name": key_name,
+                        "masked_previous": prev_masked,
+                        "masked_current": new_masked,
+                        "actor_role": actor_role,
+                        "rotated_at": now_iso,
+                    },
+                }
+                events.append(event)
+                self._audit_history.append(event)
+            return events, self._snapshot_unlocked()
+
+    @property
+    def audit_history(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._audit_history)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._overrides.clear()
+            self._metadata.clear()
+            self._audit_history.clear()
+
+
+api_key_store = AdminApiKeyStore()
+
+
+def _validate_secret_value(key_name: str, raw_value: Any) -> str:
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        raise HTTPException(
+            status_code=422,
+            detail=f"Secret value for '{key_name}' must be a non-empty string.",
+        )
+    return raw_value.strip()
+
+
+def _extract_key_updates(payload: UpdateApiKeysRequest) -> Dict[str, str]:
+    raw_pairs: Dict[str, Any] = {}
+    if payload.keys is not None:
+        raw_pairs.update(payload.keys)
+    if payload.key_name is not None:
+        secret = payload.api_key if payload.api_key is not None else payload.value
+        raw_pairs[payload.key_name] = secret
+    if payload.model_extra:
+        raw_pairs.update(payload.model_extra)
+
+    if not raw_pairs:
+        raise HTTPException(
+            status_code=422,
+            detail="At least one API key update must be provided.",
+        )
+
+    cleaned: Dict[str, str] = {}
+    for raw_name, raw_val in raw_pairs.items():
+        norm_name = normalize_key_name(str(raw_name))
+        cleaned[norm_name] = _validate_secret_value(norm_name, raw_val)
+    return cleaned
+
+
+def _record_key_rotation_audit(events: List[Dict[str, Any]]) -> bool:
+    """Write key rotation events to ``audit_logs`` inside a DB transaction."""
+    try:
+        with transaction() as conn:
+            for event in events:
+                log_action(
+                    conn=conn,
+                    actor=event["actor"],
+                    action=event["action"],
+                    entity_type=event["entity_type"],
+                    entity_id=event["entity_id"],
+                    details_dict=event["details"],
+                )
+        return True
+    except (psycopg.Error, OSError, TimeoutError) as exc:
+        logger.warning(
+            "Unable to persist key rotation audit log to database (%s).",
+            type(exc).__name__,
+        )
+        return False
+
+
+router = APIRouter(prefix="/api/v1/admin/settings", tags=["Admin Settings"])
+
+
+@router.get("/keys", response_model=AdminApiKeysResponse)
+def get_admin_api_keys(
+    current_user: dict = Depends(require_roles(["admin"])),
+) -> AdminApiKeysResponse:
+    """Return configured API keys masked to their last 4 characters (admin only)."""
+    return AdminApiKeysResponse(keys=api_key_store.get_masked_keys())
+
+
+@router.put("/keys", response_model=AdminApiKeysUpdateResponse)
+def update_admin_api_keys(
+    payload: UpdateApiKeysRequest,
+    current_user: dict = Depends(require_roles(["admin"])),
+) -> AdminApiKeysUpdateResponse:
+    """Rotate one or more API keys and log the event to ``audit_logs`` (admin only)."""
+    updates = _extract_key_updates(payload)
+    actor = str(current_user.get("id") or current_user.get("email") or "admin")
+    events, masked_snapshot = api_key_store.rotate_keys(
+        updates=updates,
+        actor=actor,
+        actor_role=current_user.get("role"),
+    )
+    _record_key_rotation_audit(events)
+    return AdminApiKeysUpdateResponse(
+        status="updated",
+        rotated_keys=list(updates.keys()),
+        keys=masked_snapshot,
+    )
+
+
+def create_admin_settings_app() -> FastAPI:
+    """Create a FastAPI app exposing the admin settings keys endpoints."""
+    admin_app = FastAPI(title="Admin Settings API")
+    admin_app.include_router(router)
+    return admin_app
+
+
+app = create_admin_settings_app()
